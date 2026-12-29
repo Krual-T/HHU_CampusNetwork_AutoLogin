@@ -19,9 +19,12 @@ offers an uninstall/reinstall flow that asks for credentials again.
 
 ## Behavior
 
-- Read the current Wi-Fi interface, SSID, and MAC together. A missing or ambiguous
-  connected interface stops authentication. Recheck the complete identity immediately
-  before each credential POST and before own-session logout.
+- Read the connected SSID through Windows `WlanConnectionProfileDetails.GetConnectedSsid()`
+  using built-in Windows PowerShell. This does not require enabling Location or scanning
+  nearby networks. Include captive-portal connections; ignore saved, disconnected profiles.
+  Match the sole active WLAN profile to an up wireless adapter by its ID to obtain the
+  interface name and MAC. Missing or ambiguous matches stop authentication. Recheck the
+  complete identity before each credential POST and before own-session logout.
 - Probe the existing gateway and accept an online result only at the exact HTTP portal
   hosts (`10.96.0.155`, `eportal.hhu.edu.cn`) and `/eportal/success.jsp` path. Validate the
   portal index URL before extracting its dynamic query string. Known index page ports
