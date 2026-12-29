@@ -97,25 +97,107 @@ def test_payload_keeps_original_double_encoding_and_fields():
     assert payload.endswith("operatorPwd=&operatorUserId=&validcode=&passwordEncrypt=false")
 
 
-def test_netsh_english_chinese_and_interface_blocks(monkeypatch):
-    text = """
-    Name : Wi-Fi
-    Physical address : 00:11:22:AA:BB:CC
-    SSID : Hohai University
-    BSSID : ff:ff:ff:ff:ff:ff
-    名称 : Wi-Fi 2
-    物理地址 : 00-11-22-DD-EE-FF
-    SSID : Other network
-    """
-    interfaces = login.parse_wifi_interfaces(text)
-    assert interfaces == [WIFI, login.WifiIdentity("Wi-Fi 2", "Other network", "001122ddeeff")]
-    monkeypatch.setattr(
-        login.subprocess,
-        "run",
-        lambda *a, **k: subprocess.CompletedProcess([], 0, stdout=text.encode("utf-8")),
-    )
-    monkeypatch.setattr(login.ctypes.windll.kernel32, "GetOEMCP", lambda: 65001)
-    assert login.current_wifi() is None
+def wlan_snapshot(identity=WIFI):
+    return {
+        "profiles": [{"id": "wifi-a", "ssid": identity.ssid}],
+        "adapters": [{"id": "wifi-a", "name": identity.name, "mac": identity.mac.upper()}],
+    }
+
+
+def windows_wlan(monkeypatch, *snapshots):
+    """Only the Windows process boundary is simulated; no location access is available."""
+    replies = iter(snapshots)
+
+    def run(command, **kwargs):
+        if Path(command[0]).stem.lower() == "netsh":
+            raise subprocess.CalledProcessError(1, command, stderr=b"Access is denied")
+        assert Path(command[0]).stem.lower() == "powershell"
+        reply = next(replies, snapshots[-1])
+        if isinstance(reply, Exception):
+            raise reply
+        payload = (
+            reply if isinstance(reply, bytes) else json.dumps(reply, ensure_ascii=False).encode()
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=payload)
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def test_location_off_reads_matching_interface_not_first_adapter(monkeypatch):
+    other = login.WifiIdentity("无线局域网", "河海 Guest", "001122ddeeff")
+    data = wlan_snapshot(other)
+    data["adapters"].insert(0, {"id": "wifi-b", "name": "Wi-Fi 2", "mac": WIFI.mac})
+    windows_wlan(monkeypatch, wlan_snapshot(), data)
+    assert login.current_wifi() == WIFI
+    assert login.current_wifi() == other
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["none", "two", "other", "unbound", "duplicate", "no_ssid", "bad_mac", "no_name", "no_id"],
+)
+def test_wifi_not_proven_stops_before_portal(case, monkeypatch, requests_mock, store):
+    data = wlan_snapshot()
+    if case == "none":
+        data["profiles"].clear()
+    elif case == "two":
+        data["profiles"].append({"id": "wifi-b", "ssid": OTHER_WIFI.ssid})
+    elif case == "other":
+        data = wlan_snapshot(OTHER_WIFI)
+    elif case == "unbound":
+        data["adapters"][0]["id"] = "wifi-b"
+    elif case == "duplicate":
+        data["adapters"].append(data["adapters"][0].copy())
+    elif case == "no_ssid":
+        data["profiles"][0]["ssid"] = None
+    elif case == "no_id":
+        data["profiles"][0].pop("id")
+        data["adapters"][0].pop("id")
+    elif case == "no_name":
+        data["adapters"][0].pop("name")
+    else:
+        data["adapters"][0]["mac"] = "not-a-mac"
+    windows_wlan(monkeypatch, data)
+    assert login.main(["--check"]) == 2
+    assert login.CampusLogin(requests.Session(), store).run() == 0
+    assert requests_mock.call_count == 0
+    assert not store.writes
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        subprocess.TimeoutExpired("probe", 5),
+        subprocess.CalledProcessError(1, "probe"),
+        b"not-json",
+        b"null",
+    ],
+)
+def test_wifi_read_error_fails_closed(failure, monkeypatch, requests_mock):
+    windows_wlan(monkeypatch, failure)
+    assert login.main(["--check"]) == 1
+    assert requests_mock.call_count == 0
+
+
+def test_location_off_auto_login_and_verify(requests_mock, monkeypatch, store):
+    windows_wlan(monkeypatch, wlan_snapshot())
+    offline(requests_mock, [{"text": OFFLINE_HTML}, online_response()])
+    api(requests_mock, "login", json={"result": "success"})
+    assert login.CampusLogin(requests.Session(), store).run() == 0
+    posts = [r for r in requests_mock.request_history if r.method == "POST"]
+    assert len(posts) == 1 and posts[0].url == login.API_URL + "login"
+    assert store.state["session"]["userMac"] == WIFI.mac
+    assert store.state["session"]["userIndex"] == "synthetic-new-session"
+
+
+def test_location_off_changed_adapter_does_not_send_credentials(requests_mock, monkeypatch, store):
+    changed = wlan_snapshot()
+    changed["adapters"][0]["mac"] = "001122445566"
+    windows_wlan(monkeypatch, wlan_snapshot(), changed)
+    offline(requests_mock)
+    assert login.CampusLogin(requests.Session(), store).run() == 1
+    assert [req.method for req in requests_mock.request_history] == ["GET"]
+    assert not store.writes
 
 
 @pytest.mark.parametrize(

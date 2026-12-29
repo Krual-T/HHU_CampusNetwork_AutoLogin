@@ -47,44 +47,54 @@ class WifiIdentity:
     mac: str
 
 
-def parse_wifi_interfaces(text):
-    """Keep interface blocks together so multiple adapters cannot mix identities."""
-    interfaces = []
-    current = {}
-    labels = {"name": "name", "名称": "name", "physical address": "mac", "物理地址": "mac"}
-    for line in text.splitlines():
-        match = re.match(r"^\s*([^:]+?)\s*:\s*(.*?)\s*$", line)
-        if not match:
-            continue
-        label, value = match.groups()
-        key = labels.get(label.lower(), "ssid" if label.upper() == "SSID" else None)
-        if key == "name":
-            if current:
-                interfaces.append(current)
-            current = {"name": value}
-        elif key and current:
-            current[key] = value
-    if current:
-        interfaces.append(current)
-    return [
-        WifiIdentity(item["name"], item["ssid"], normalize_mac(item.get("mac", "")))
-        for item in interfaces
-        if item.get("ssid") and normalize_mac(item.get("mac", ""))
-    ]
+# GetConnectedSsid reads only the connected WLAN, even with Windows Location off.
+# Keep constrained connections: a captive portal is precisely the case we need to handle.
+WLAN_QUERY = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$info = [Windows.Networking.Connectivity.NetworkInformation,Windows.Networking.Connectivity,ContentType=WindowsRuntime]
+$profiles = @(foreach ($p in $info::GetConnectionProfiles()) {
+    if ($p.IsWlanConnectionProfile -and $p.GetNetworkConnectivityLevel() -ne 'None') {
+        @{id=$p.NetworkAdapter.NetworkAdapterId.ToString(); ssid=$p.WlanConnectionProfileDetails.GetConnectedSsid()}
+    }
+})
+$adapters = @(foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+    if ($nic.NetworkInterfaceType -eq 'Wireless80211' -and $nic.OperationalStatus -eq 'Up') {
+        @{id=([guid]$nic.Id).ToString(); name=$nic.Name; mac=$nic.GetPhysicalAddress().ToString()}
+    }
+})
+ConvertTo-Json -InputObject @{profiles=$profiles; adapters=$adapters} -Depth 3 -Compress
+"""
 
 
 def current_wifi():
+    """Match the only active WLAN to its own adapter, not to an arbitrary default route."""
+    powershell = Path(os.environ["SystemRoot"]) / r"System32\WindowsPowerShell\v1.0\powershell.exe"
     result = subprocess.run(
-        ["netsh", "wlan", "show", "interfaces"],
+        [str(powershell), "-NoProfile", "-NonInteractive", "-Command", WLAN_QUERY],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         check=True,
         timeout=5,
         creationflags=subprocess.CREATE_NO_WINDOW,
     )
-    # netsh uses the active Windows OEM code page; GBK was used by the original script.
-    code_page = ctypes.windll.kernel32.GetOEMCP()
-    interfaces = parse_wifi_interfaces(result.stdout.decode(f"cp{code_page}", errors="replace"))
-    return interfaces[0] if len(interfaces) == 1 else None
+    data = json.loads(result.stdout)
+    if not isinstance(data, dict) or not isinstance(data.get("adapters"), list):
+        raise TypeError("Invalid WLAN data")
+    profiles = data.get("profiles")
+    if not isinstance(profiles, list) or len(profiles) != 1 or not isinstance(profiles[0], dict):
+        return None
+    adapter_id, ssid = profiles[0].get("id"), profiles[0].get("ssid")
+    if not all(isinstance(value, str) and value for value in (adapter_id, ssid)):
+        return None
+    matches = [a for a in data["adapters"] if isinstance(a, dict) and a.get("id") == adapter_id]
+    if len(matches) != 1:
+        return None
+    name, address = matches[0].get("name"), matches[0].get("mac")
+    mac = normalize_mac(address) if isinstance(address, str) else ""
+    if not isinstance(name, str) or not name or not mac:
+        return None
+    return WifiIdentity(name, ssid, mac)
 
 
 class NamedMutex:
